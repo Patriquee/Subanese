@@ -194,44 +194,48 @@ if (!db.prepare("SELECT 1 FROM products LIMIT 1").get()) {
   ].forEach((product) => insert.run(...product));
 }
 
-// Stable product IDs keep cake flavours compatible with saved bags and orders.
-const cakeCatalog = [
-  { collection: "Vanilla Cakes", items: [
-    ["Vanilla Chocolate", 2200], ["Vanilla Cardamom", 2300],
-    ["Vanilla Strawberry", 2400], ["Chocolate Chip", 2400],
-    ["Yoghurt Vanilla", 2400], ["Cream and Cookie", 2500]
-  ] },
-  { collection: "Chocolate Cakes", items: [
-    ["Peppermint Chocolate", 2400], ["Double Chocolate", 2500],
-    ["Blackforest Cake", 2500], ["Red Velvet Cake", 2800],
-    ["Chocolate Orange", 3000]
-  ] },
-  { collection: "Fresh Fruit Cakes", items: [
-    ["Passion Curd", 2600], ["Lemon Blueberry with Poppy Seeds", 2700],
-    ["Pinnacolada", 2700], ["Blueberry Cake", 2700],
-    ["Orange Curd with Poppy Seeds", 2800], ["Lemon Curd", 3000],
-    ["Carrot Cake", 3200]
-  ] },
-  { collection: "Sweet Tooth", items: [
-    ["Fruit Cake", 3200], ["Caramel Spice Cake", 3000],
-    ["Fudge Cake", 3200], ["Butterscotch", 3000],
-    ["Rainbow & Confetti", 3000]
-  ] }
-].map((group, groupIndex) => ({
-  ...group,
-  items: group.items.map(([name, price], index) => ({
-    id: 101 + groupIndex * 100 + index, name, price
-  }))
-}));
-const insertCake = db.prepare(
-  "INSERT OR IGNORE INTO products (id, name, category, price, stock, allergens, icon) VALUES (?, ?, ?, ?, ?, ?, ?)"
-);
-for (const group of cakeCatalog) {
-  for (const cake of group.items) {
-    insertCake.run(cake.id, cake.name, "Cakes", cake.price, 12,
-      "Recipe-dependent; ask the bakery about ingredients and allergens", "??");
-  }
+// Recipe numbers refer to physical PDF pages. Stable IDs keep exact price-list matches
+// compatible with existing bags and orders.
+const recipeCatalog = require("./recipe-catalog.json");
+const legacyIngredientPreferences = ["Cheese / cream cheese", "Milk", "Cream", "Butter", "Yoghurt", "Nuts"];
+const allowedIngredientPreferences = [...legacyIngredientPreferences, "Wheat (gluten)", "Eggs", "Peanuts", "Tree nuts", "Sesame", "Soy", "Gelatin"];
+function productIngredientPreferences(product) {
+  return product.ingredient_options === null ? legacyIngredientPreferences : JSON.parse(product.ingredient_options);
 }
+
+db.exec("BEGIN IMMEDIATE");
+try {
+  const columns = db.prepare("PRAGMA table_info(products)").all();
+  if (!columns.some(column => column.name === "ingredient_options")) {
+    db.exec("ALTER TABLE products ADD COLUMN ingredient_options TEXT");
+  }
+  db.exec("CREATE TABLE IF NOT EXISTS catalog_migrations (name TEXT PRIMARY KEY)");
+  const migration = "ivanis-recipe-catalog-v1";
+  if (!db.prepare("SELECT 1 FROM catalog_migrations WHERE name = ?").get(migration)) {
+    db.exec(`UPDATE products SET active = 0 WHERE id IN (
+      1, 2, 3, 101, 102, 103, 104, 105, 106, 201, 202, 203, 204, 205,
+      301, 302, 303, 304, 305, 306, 307, 401, 402, 403, 404, 405
+    )`);
+    const importRecipe = db.prepare(`
+      INSERT INTO products (id, name, category, price, stock, ingredients, allergens, ingredient_options, image_url, active)
+      VALUES (?, ?, ?, ?, 12, ?, ?, ?, '', 1)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category,
+        price = excluded.price, ingredients = excluded.ingredients, allergens = excluded.allergens,
+        ingredient_options = excluded.ingredient_options, image_url = '', active = 1
+    `);
+    for (const [id, name, category, , price, ingredients, allergens, options] of recipeCatalog) {
+      importRecipe.run(id, name, category, price, ingredients, allergens, JSON.stringify(options));
+    }
+    db.prepare("INSERT INTO catalog_migrations (name) VALUES (?)").run(migration);
+  }
+  db.exec("COMMIT");
+} catch (error) {
+  db.exec("ROLLBACK");
+  throw error;
+}
+
+const cakeGroups = ["Vanilla Cakes", "Chocolate Cakes", "Fresh Fruit Cakes", "Sweet Tooth"];
+const cakeCollectionsById = Object.fromEntries(recipeCatalog.filter(row => row[3]).map(row => [row[0], row[3]]));
 
 if (process.argv.includes("--reset-admin-password")) {
   const password = randomBytes(18).toString("base64url");
@@ -419,6 +423,7 @@ function requireAdmin(request) {
 }
 
 const finance = require('./finance.cjs').createFinance(db, {currency: CURRENCY, deliveryFee: DELIVERY_FEE});
+const { analyticsSnapshot, askAnalytics } = require('./analytics-agent.cjs');
 
 const loginAttempts = new Map();
 
@@ -807,10 +812,12 @@ const server = http.createServer(async (request, response) => {
             );
           }
 
+          if (product.price === null) fail("A price must be set before this item can be ordered.");
           seen.add(product.id);
           const excluded = item.excluded ?? [];
-          if (!Array.isArray(excluded) || excluded.length > 6 ||
-              excluded.some(value => !["Cheese / cream cheese", "Milk", "Cream", "Butter", "Yoghurt", "Nuts"].includes(value)) ||
+          const options = productIngredientPreferences(product);
+          if (!Array.isArray(excluded) || excluded.length > options.length ||
+              excluded.some(value => !options.includes(value)) ||
               new Set(excluded).size !== excluded.length) {
             fail("Choose valid ingredient preferences.");
           }
@@ -925,7 +932,7 @@ const server = http.createServer(async (request, response) => {
       const customerEmail = customer.email;
       const date = validDate(body.date);
       const size = text(body.size, "size", 30);
-      const flavor = text(body.flavor, "flavour", 30);
+      const flavor = text(body.flavor, "flavour", 100);
       const notes = text(
         body.notes,
         "cake idea",
@@ -934,7 +941,7 @@ const server = http.createServer(async (request, response) => {
 
       if (
         !["0.5 kg", "1 kg", "1.5 kg", "2 kg", "3 kg", "4 kg", "5 kg"].includes(size) ||
-        !cakeCatalog.flatMap(group => group.items.map(item => item.name)).includes(flavor)
+        !db.prepare("SELECT 1 FROM products WHERE active = 1 AND category = ? AND name = ?").get("Cakes", flavor)
       ) {
         fail("Choose a supported cake option.");
       }
@@ -992,6 +999,18 @@ const server = http.createServer(async (request, response) => {
     // Protected administrator endpoints.
     if (pathname.startsWith("/api/admin")) {
       requireAdmin(request);
+      if (pathname === '/api/admin/ask-analytics' && request.method === 'POST') {
+        adminAuth.limit('ask-analytics', 20);
+        const body = await readBody(request);
+        const question = text(body.question, 'analytics question', 800);
+        if (![7, 30, 90].includes(body.days)) fail('Choose a valid reporting period.');
+        const report = analyticsSnapshot(db, finance, body.days);
+        const result = await askAnalytics(question, report, {
+          apiKey: process.env.OPENAI_API_KEY,
+          model: process.env.OPENAI_ANALYTICS_MODEL || 'gpt-5-mini'
+        });
+        return send({ ...result, report });
+      }
       if (pathname === '/api/admin/users' && request.method === 'GET') {
         return send(db.prepare(
           'SELECT name, email, phone, gender, birth_year, location, created FROM customers ORDER BY created DESC, id DESC'
@@ -1155,11 +1174,8 @@ const server = http.createServer(async (request, response) => {
         (request.method === "POST" && pathname === "/api/admin/products")
       ) {
         const creating = request.method === "POST";
-        const id = creating ? Math.max(1000, db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM products").get().id) : Number(
-          pathname.split("/").pop()
-        );
-
         const body = await readBody(request);
+        const id = creating ? Math.max(1000, db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM products").get().id) : Number(pathname.split("/").pop());
 
         const currentProduct = creating ? {ingredients: "", image_url: "", allergens: ""} : db
             .prepare(
@@ -1182,28 +1198,36 @@ const server = http.createServer(async (request, response) => {
           if (imageURL.protocol !== "https:" || imageURL.username || imageURL.password || image.length > 2048) fail("Enter a valid HTTPS image URL.");
         }
 
+        const price = body.price === undefined && !creating ? currentProduct.price :
+          body.price === null || body.price === "" ? null : integer(body.price, 1, 1000000);
+        const ingredientOptions = body.ingredient_options;
+        if (ingredientOptions !== undefined && (!Array.isArray(ingredientOptions) ||
+            ingredientOptions.some(value => !allowedIngredientPreferences.includes(value)) ||
+            new Set(ingredientOptions).size !== ingredientOptions.length)) fail("Choose valid allergen options.");
+        const savedOptions = ingredientOptions === undefined ? (creating ? "[]" : currentProduct.ingredient_options) : JSON.stringify(ingredientOptions);
+
         if (creating) {
           const name = text(body.name, "item name", 100);
           const category = text(body.category, "category", 60);
-          const price = integer(body.price, 1, 1000000);
           const stock = integer(body.stock, 0, 10000);
           if (!ingredients.trim()) fail("Enter the item's ingredients.");
           if (!allergens.trim()) fail("Enter allergen information, or state if none are declared.");
-          db.prepare("INSERT INTO products (id, name, category, price, stock, allergens, icon, ingredients, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(id, name, category, price, stock, allergens.trim(), "", ingredients.trim(), image);
+          db.prepare("INSERT INTO products (id, name, category, price, stock, allergens, icon, ingredients, image_url, ingredient_options) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(id, name, category, price, stock, allergens.trim(), "", ingredients.trim(), image, savedOptions);
           return send({id}, 201);
         }
 
         db.prepare(`
           UPDATE products
-          SET price = ?, stock = ?, ingredients = ?, image_url = ?, allergens = ?, name = ?, category = ?
+          SET price = ?, stock = ?, ingredients = ?, image_url = ?, allergens = ?, ingredient_options = ?, name = ?, category = ?
           WHERE id = ?
         `).run(
-          integer(body.price, 1, 1000000),
+          price,
           integer(body.stock, 0, 10000),
           ingredients.trim(),
           image,
           allergens.trim(),
+          savedOptions,
           body.name === undefined ? currentProduct.name : text(body.name, "item name", 100),
           body.category === undefined ? currentProduct.category : text(body.category, "category", 60),
           id
@@ -1969,8 +1993,28 @@ body:not(.admin-view) .store-card .store-allergens { font-size: 12px; line-heigh
 
 
 .account-auth { max-width: 600px; margin-inline: auto; }
-.analytics-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.analytics-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
 .analytics-tabs [aria-current="page"] { font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
+.analytics-print-context { display: none; }
+.analytics-agent-form textarea { min-height: 96px; }
+.analytics-agent-answer { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media print {
+  @page analytics-report { size: A4; margin: 12mm; }
+  body:has(#analytics-report-header) { page: analytics-report; background: white; color: #172033; }
+  body:has(#analytics-report-header) > :not(#main),
+  body:has(#analytics-report-header) .admin-sidebar,
+  body:has(#analytics-report-header) .admin-toolbar,
+  body:has(#analytics-report-header) .admin-content > :not(#analytics-report-header, .analytics-print-section),
+  body:has(#analytics-report-header) :is(.analytics-heading-actions, .analytics-filters, .analytics-agent-form, .finance-entry, .finance-records, .finance-heading > a) { display: none !important; }
+  body:has(#analytics-report-header) :is(#main, .admin-layout, .admin-content) { display: block; width: auto; max-width: none; margin: 0; padding: 0; }
+  #analytics-report-header, .analytics-print-section { --ink: #172033; --cream: white; --line: #dbe2ec; color-scheme: light; print-color-adjust: exact; }
+  .analytics-print-context { display: block; margin-bottom: 12px; }
+  .analytics-print-section :is(.analytics-kpi, .analytics-alert, .finance-metric, tr, svg) { break-inside: avoid; }
+  .analytics-print-section :is(h2, h3, summary) { break-after: avoid; }
+  .analytics-print-section .table { overflow: visible; max-height: none; }
+  #dashboard-results .analytics-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #dashboard-results > .analytics-main-grid { grid-template-columns: 1fr; }
+}
 .birth-date-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .birth-date-entry label { min-width: 0; }
 .birth-date-entry [data-birth-date-calendar] { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 8px; }
@@ -2185,7 +2229,7 @@ function bagDetails() {
         product => product.id === item.id
       )
     }))
-    .filter(item => item.product);
+    .filter(item => item.product && item.product.price !== null);
 }
 
 function subtotal() {
@@ -2222,7 +2266,10 @@ function addToBag(id, preferences) {
   return true;
 }
 
-const ingredientPreferences = ["Cheese / cream cheese", "Milk", "Cream", "Butter", "Yoghurt", "Nuts"];
+const productIngredientPreferences = product => product.ingredient_options === null
+  ? ${JSON.stringify(legacyIngredientPreferences)} : JSON.parse(product.ingredient_options);
+const allowedIngredientPreferences = ${JSON.stringify(allowedIngredientPreferences)};
+const productPrice = product => product.price === null ? 'Price pending' : money(product.price);
 function preferenceSummary(item) {
   const excluded = Array.isArray(item.excluded) ? item.excluded : [];
   return (excluded.length || item.notes) ? '<p class="small">Bakery confirmation needed. ' +
@@ -2236,24 +2283,25 @@ function showProduct(id, edit = false) {
   rememberViewedProduct(id);
   const existing = bag.find(item => item.id === id);
   const excluded = existing?.excluded || [];
+  const options = productIngredientPreferences(product);
   $('#cart').close();
   $('#cake-content').innerHTML =
     '<h2 id="cake-title">' + escapeHTML(product.name) + '</h2>' +
     photoImage(productPhoto(product), 'cake-detail-photo') + stockPhotoCredit(productPhoto(product).source) +
-    '<p>' + escapeHTML(product.category) + ' &middot; 48 hours notice</p><p class="price">' + money(product.price) + (cakeMenu.some(group => group.items.some(item => item.id === id)) ? ' / 1 kg cake' : '') + '</p><p>' + (product.stock ? product.stock + ' available' : 'Sold out') + '</p>' +
-    '<h3>Ingredients &amp; allergens</h3>' + ingredientList(product) + '<p>Allergens: ' + escapeHTML(product.allergens || 'Please confirm with the bakery') + '.</p>' +
-    '<form id="cake-preferences"><fieldset><legend>Ingredient preferences</legend>' +
-    '<p>Checked means no change requested. Uncheck ingredients you want the bakery to omit or substitute, if present. These are preference options, not a recipe list.</p>' +
-    ingredientPreferences.map((name, index) => '<label class="ingredient-option"><input type="checkbox" name="ingredient" value="' + index + '" ' + (excluded.includes(name) ? '' : 'checked') + '>' + escapeHTML(name) + '</label>').join('') +
-    '</fieldset><p class="notice">Changes need bakery confirmation. Removing cheese alone does not make an item lactose-free: other ingredients may contain dairy. Shared-kitchen cross-contact is possible.</p>' +
+    '<p>' + escapeHTML(product.category) + ' &middot; 48 hours notice</p><p class="price">' + productPrice(product) + (product.price !== null && product.category === 'Cakes' ? ' / 1 kg cake' : '') + '</p>' +
+    '<h3>Recipe ingredients</h3>' + ingredientList(product) + '<p>Allergens: ' + escapeHTML(product.allergens || 'Please confirm with the bakery') + '.</p>' +
+    '<form id="cake-preferences">' + (options.length ? '<fieldset><legend>Allergen and dietary requests</legend>' +
+    '<p>Select any listed ingredient or allergen you want the bakery to avoid or substitute.</p>' +
+    options.map(name => '<label class="ingredient-option"><input type="checkbox" name="ingredient" value="' + escapeHTML(name) + '" ' + (excluded.includes(name) ? 'checked' : '') + '>' + escapeHTML(name) + '</label>').join('') +
+    '</fieldset>' : '') + '<p class="notice">The bakery must confirm substitutions and dietary requests. Shared-kitchen cross-contact is possible.</p>' +
     '<label>Dietary needs or substitution requests<textarea name="notes" maxlength="500" placeholder="Tell us about lactose intolerance, allergies, or preferred substitutes">' + escapeHTML(existing?.notes || '') + '</textarea></label>' +
     '<p class="small">Preferences apply to all quantities of this item in your bag. Price shown is the standard recipe price; the bakery must confirm any substitution cost.</p>' +
-    '<button class="btn" ' + (!product.stock && !edit ? 'disabled' : '') + '>' + (edit ? 'Save preferences' : 'Add to bag &middot; ' + money(product.price)) + '</button></form>';
+    '<button class="btn" ' + ((!product.stock || product.price === null) && !edit ? 'disabled' : '') + '>' + (edit ? 'Save preferences' : product.price === null ? 'Price pending' : 'Add to bag &middot; ' + money(product.price)) + '</button></form>';
   $('#cake-preferences').onsubmit = event => {
     event.preventDefault();
     const form = event.target;
     const preferences = {
-      excluded: Array.from(form.querySelectorAll('input[name="ingredient"]')).filter(input => !input.checked).map(input => ingredientPreferences[Number(input.value)]),
+      excluded: Array.from(form.querySelectorAll('input[name="ingredient"]')).filter(input => input.checked).map(input => input.value),
       notes: form.elements.notes.value.trim()
     };
     if (edit && existing) { Object.assign(existing, preferences); saveBag(); }
@@ -2285,8 +2333,7 @@ function pexelsImage(id, width = 800) {
 }
 function productPhoto(product) {
   if (product.image_url) return {image: product.image_url, alt: product.name, source: null};
-  const cake = cakeMenu.flatMap(group => group.items).find(cake => cake.id === product.id);
-  if (cake) return { image: cake.image, alt: cake.photo.alt, source: cake.photo.source };
+  if (product.ingredient_options !== null) return {image: '', alt: '', source: null};
   const photo = originalProductPhotos[product.id] || stockPhotos[product.category] || stockPhotos.Pastries;
   return { image: pexelsImage(photo[0]), alt: photo[1], source: 'https://www.pexels.com/photo/' + photo[0] + '/' };
 }
@@ -2300,13 +2347,14 @@ function imageSources(url, sizes) {
   return ' srcset="' + [400,800,1200].map(width => escapeHTML(sized(width)) + ' ' + width + 'w').join(', ') + '" sizes="' + sizes + '"';
 }
 function photoImage(photo, className = '') {
+  if (!photo.image) return '';
   return '<img class="' + className + '" src="' + escapeHTML(photo.image) + '" alt="' + escapeHTML(photo.alt) + '" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><small hidden>Image unavailable</small>';
 }
 
 function showProductImage(id) {
   const product = products.find(product => product.id === id);
   const thumbnail = document.querySelector('[data-image="' + id + '"]');
-  if (!product || !thumbnail) return;
+  if (!product || !thumbnail || !productPhoto(product).image) return;
   document.querySelectorAll('.inline-photo-preview').forEach(preview => preview.querySelector('button').click());
   const photo = productPhoto(product);
   const largePhoto = {...photo, image: photo.image.replace(/([?&])w=\d+/, '$1w=1600')};
@@ -2334,36 +2382,16 @@ function ingredientList(product) {
   return items.length ? '<ul>' + items.map(value => '<li>' + escapeHTML(value) + '</li>').join('') + '</ul>' : '<p>Full ingredient list: please confirm with the bakery.</p>';
 }
 
-function inlineIngredientDetails(product) {
-  if (!product) return '';
-  return '<button type="button" class="cake-options" data-ingredients="' + product.id +
-    '" aria-expanded="false" aria-controls="ingredients-' + product.id + '">Ingredients &amp; options</button>' +
-    '<div id="ingredients-' + product.id + '" class="inline-ingredients" hidden>' +
-      '<p><strong>Ingredients &amp; allergens</strong></p>' +
-      ingredientList(product) + '<ul><li>Allergens: ' + escapeHTML(product.allergens || 'Please confirm with the bakery') + '</li>' +
-      '<li>Full ingredient list and substitutions: please confirm with the bakery.</li>' +
-      '<li>Shared-kitchen cross-contact is possible.</li></ul>' +
-      '<p class="small">Dietary requests can be added in the item details or edited in your bag.</p>' +
-    '</div>';
-}
-
 function productCards(list) {
   return list.map(product => '<article class="product store-card minimal-product"><button type="button" class="minimal-product-link" data-product="' + product.id + '" aria-haspopup="dialog" aria-controls="cake-details" aria-label="View details for ' + escapeHTML(product.name) + (!product.stock ? ' (sold out)' : '') + '">' +
     '<span class="minimal-product-name">' + escapeHTML(product.name) + '</span><span class="minimal-product-image">' + photoImage(productPhoto(product)) + '</span>' +
-    '<span class="minimal-product-price">' + money(product.price) + (product.category === 'Cakes' ? ' <small>/ 1 kg cake</small>' : '') + '</span></button><button type="button" class="btn minimal-add" data-add="' + product.id + '" aria-label="Add ' + escapeHTML(product.name) + ' to bag"' + (!product.stock ? ' disabled' : '') + '>' + (product.stock ? 'Add to bag +' : 'Sold out') + '</button></article>').join('');
+    '<span class="minimal-product-price">' + productPrice(product) + (product.price !== null && product.category === 'Cakes' ? ' <small>/ 1 kg cake</small>' : '') + '</span></button><button type="button" class="btn minimal-add" data-add="' + product.id + '" aria-label="Add ' + escapeHTML(product.name) + ' to bag"' + (!product.stock || product.price === null ? ' disabled' : '') + '>' + (product.price === null ? 'Price pending' : product.stock ? 'Add to bag +' : 'Sold out') + '</button></article>').join('');
 }
 
 function bindAddButtons() {
   window.SubaneseUI?.mountProductCards({
-    products, photo: product => photoImage(productPhoto(product)), money,
+    products, photo: product => photoImage(productPhoto(product)), productPrice,
     onDetails: showProduct, onAdd: addToBag,
-  });
-  document.querySelectorAll('[data-ingredients]').forEach(button => {
-    button.onclick = () => {
-      const details = $('#ingredients-' + button.dataset.ingredients);
-      details.hidden = !details.hidden;
-      button.setAttribute('aria-expanded', String(!details.hidden));
-    };
   });
   document.querySelectorAll('[data-product]').forEach(button => { if (!button.closest('[data-react-product]')) button.onclick = () => showProduct(Number(button.dataset.product)); });
   document.querySelectorAll('[data-image]').forEach(button => { button.onclick = () => showProductImage(Number(button.dataset.image)); });
@@ -2393,10 +2421,10 @@ function recentlyViewedMarkup() {
 function homePage() {
   const featured = [...products.filter(product => product.stock > 0), ...products.filter(product => !product.stock)].slice(0,4);
   const cake = products.find(product => product.category === 'Cakes' && product.stock > 0) || products[0];
-  const photo = cake ? productPhoto(cake) : {image:bakeryCategories[0].image,alt:bakeryCategories[0].photoAlt};
+  const photo = cake ? productPhoto(cake) : {image: '', alt: ''};
   main.innerHTML = '<div class="premium-home discovery-home"><form id="home-search" class="discovery-search" role="search"><label for="home-search-input">Find your next sweet favourite</label><div><input id="home-search-input" name="q" type="search" placeholder="Search cakes, cookies, flavours..." maxlength="100"><button class="btn" type="submit">Search the bakery</button></div></form>' +
     '<section class="discovery-categories" aria-labelledby="browse-title"><div class="premium-section-heading"><h2 id="browse-title">Shop by category</h2><a class="text-link" href="#/shop">See all &rarr;</a></div><div class="discovery-category-grid">' + bakeryCategories.map(category => '<a class="premium-category" href="#/shop?category=' + encodeURIComponent(category.name) + '"><img src="' + escapeHTML(category.image) + '" alt="' + escapeHTML(category.photoAlt) + '" width="220" height="220" loading="lazy" decoding="async"><h3>' + escapeHTML(category.name) + '</h3></a>').join('') + '</div></section>' +
-    '<section class="premium-hero discovery-hero" aria-labelledby="home-title"><div class="premium-hero-copy"><span class="eyebrow">Subanese &middot; We bake, you take</span><h1 id="home-title">Make room for<br><em>sweet moments.</em></h1><p>Cakes for your celebrations. Little treats for your everyday. Find something delicious to share.</p><div class="premium-actions"><a class="btn" href="#/shop">Shop the bakes &rarr;</a><a class="btn secondary" href="#/custom">Create a custom cake</a></div><p class="premium-order-note">At least 48 hours of notice &middot; Pickup or delivery</p></div><figure class="premium-hero-media"><img src="' + escapeHTML(photo.image) + '" alt="' + escapeHTML(photo.alt) + '" width="800" height="800" fetchpriority="high" decoding="async"><figcaption>' + (cake ? escapeHTML(cake.name) : 'From our bakery') + '</figcaption></figure></section>' +
+    '<section class="premium-hero discovery-hero" aria-labelledby="home-title"><div class="premium-hero-copy"><span class="eyebrow">Subanese &middot; We bake, you take</span><h1 id="home-title">Make room for<br><em>sweet moments.</em></h1><p>Cakes for your celebrations. Little treats for your everyday. Find something delicious to share.</p><div class="premium-actions"><a class="btn" href="#/shop">Shop the bakes &rarr;</a><a class="btn secondary" href="#/custom">Create a custom cake</a></div><p class="premium-order-note">At least 48 hours of notice &middot; Pickup or delivery</p></div><figure class="premium-hero-media">' + (photo.image ? photoImage(photo) + '<figcaption>' + escapeHTML(cake.name) + '</figcaption>' : '') + '</figure></section>' +
     '<section class="premium-section" aria-labelledby="featured-title"><div class="premium-section-heading"><div><span class="eyebrow">Explore the selection</span><h2 id="featured-title">Featured bakes</h2></div><a class="text-link" href="#/shop">See all bakes &rarr;</a></div><div class="grid premium-featured">' + (featured.length?productCards(featured):'<p>Our selection will appear here when items are available.</p>') + '</div></section>' +
     recentlyViewedMarkup() + '<section class="premium-custom"><div><span class="eyebrow">Something personal</span><h2>Your occasion.<br><em>Your kind of cake.</em></h2><p>Share your flavours, design ideas, and celebration date.</p><a class="btn" href="#/custom">Create a custom cake &rarr;</a></div><div class="premium-custom-note"><span>Made for</span><strong>the moments<br>you share.</strong></div></section>' +
     '<section class="premium-section"><div class="premium-section-heading"><h2>Good things, made simple.</h2></div><ol class="premium-steps"><li><h3>Choose your bakes</h3><p>Browse the bakery and add your preferences.</p></li><li><h3>Select your date and details</h3><p>Allow at least 48 hours before your occasion.</p></li><li><h3>Pickup or delivery</h3><p>Choose how to receive your order at checkout.</p></li></ol></section></div>';
@@ -2431,60 +2459,9 @@ const bakeryCategories = [
 }));
 
 // Licensed stock references; replace with bakery photography when available.
-const cakePhotos = {
-  "Vanilla Chocolate": [2680602, "Marbled chocolate and vanilla cake slice"],
-  "Vanilla Cardamom": [6794609, "White celebration cake with berries and flowers"],
-  "Vanilla Strawberry": [15497539, "Cake topped with strawberries and mixed berries"],
-  "Chocolate Chip": [7525196, "Chocolate drip cake with white cream and berries"],
-  "Yoghurt Vanilla": [8846914, "Light sponge cake slice with cream and berries"],
-  "Cream and Cookie": [19526812, "Cream-filled layered cake slice with berries"],
-  "Peppermint Chocolate": [37418888, "Chocolate cake slice with mint garnish"],
-  "Double Chocolate": [132694, "Rich chocolate cake on a plate"],
-  "Blackforest Cake": [17112294, "Dark layered cake with cherries and cream"],
-  "Red Velvet Cake": [34801225, "Red velvet celebration cake with blue ribbon"],
-  "Chocolate Orange": [4403073, "Chocolate celebration cake with strawberry decoration"],
-  "Passion Curd": [4722014, "Small cake decorated with colourful fresh fruit"],
-  "Lemon Blueberry with Poppy Seeds": [8478182, "Frosted citrus sponge cake with lime slices"],
-  "Pinnacolada": [20017096, "Coconut cake with fresh strawberries"],
-  "Blueberry Cake": [19534490, "Blueberry cake with ombre icing"],
-  "Orange Curd with Poppy Seeds": [12261129, "Frosted orange cake on a decorative stand"],
-  "Lemon Curd": [5635698, "Lemon cakes with mint leaves"],
-  "Carrot Cake": [5741917, "Carrot cake with cream cheese frosting and spices"],
-  "Fruit Cake": [18613263, "Round cake topped with mixed fruit and chocolate"],
-  "Caramel Spice Cake": [17820840, "Layered caramel cake slice with popcorn garnish"],
-  "Fudge Cake": [20377567, "Molten chocolate cake dusted with powdered sugar"],
-  "Butterscotch": [40443274, "Golden cake decorated with powdered sugar and lemon"],
-  "Rainbow & Confetti": [32191353, "Colourful birthday cake with decorative icing"]
-};
-
-const cakeMenu = ${JSON.stringify(cakeCatalog)}.map(group => ({ ...group, items: group.items.map(({ id, name, price }) => ({
-  id, name, price,
-  image: "https://images.pexels.com/photos/" + cakePhotos[name][0] + "/pexels-photo-" + cakePhotos[name][0] + ".jpeg?auto=compress&cs=tinysrgb&w=800",
-  photo: { source: "https://www.pexels.com/photo/" + cakePhotos[name][0] + "/", alt: cakePhotos[name][1] }
-})) }));
-
-function cakeCollections(search) {
-  return cakeMenu.map(group => {
-    const items = group.items.map(cake => {
-      const product = products.find(product => product.id === cake.id && product.category === 'Cakes');
-      return product ? {...cake, name: product.name, price: product.price} : null;
-    }).filter(cake => cake &&
-      (group.collection + " " + cake.name).toLowerCase().includes(search)
-    );
-    if (!items.length) return "";
-    return '<section class="cake-menu-group"><h3>' + escapeHTML(group.collection) +
-      '</h3><div class="grid">' + items.map(cake =>
-        '<article class="product"><button class="cake-preview art category-art" data-image="' + cake.id + '" aria-label="Enlarge photo of ' + escapeHTML(cake.name) + '">' +
-        photoImage(productPhoto(products.find(product => product.id === cake.id) || cake)) +
-        '</button>' + stockPhotoCredit(productPhoto(products.find(product => product.id === cake.id) || cake).source) + '<h3><button type="button" class="product-title" data-product="' + cake.id + '">' + escapeHTML(cake.name) + '</button></h3>' + inlineIngredientDetails(products.find(product => product.id === cake.id)) + '<p class="price">' +
-        money(products.find(product => product.id === cake.id)?.price ?? cake.price) + ' <small>/ kg</small></p>' +
-        '<p class="small">Quantity: one 1 kg cake per item. Ask the bakery about ingredients and allergens.</p>' +
-        '<button class="btn secondary" data-add="' + cake.id + '" ' +
-        (!products.find(product => product.id === cake.id)?.stock ? 'disabled' : '') + '>' +
-        (products.find(product => product.id === cake.id)?.stock ? 'Add to bag +' : 'Sold out') + '</button></article>'
-      ).join("") + '</div></section>';
-  }).join("") || '<p>No cakes match your search.</p>';
-}
+const cakeGroups = ${JSON.stringify(cakeGroups)};
+const cakeCollectionsById = ${JSON.stringify(cakeCollectionsById)};
+const cakeCollection = product => cakeCollectionsById[product.id] || 'Sweet Tooth';
 
 function categoryCards(list) {
   return list.map(category =>
@@ -2539,18 +2516,18 @@ function shopPage(target = main) {
     const stock = $('#store-available').checked;
     renderCategoryNavigation(category);
     const list = products.filter(item => {
-      const collection = cakeMenu.find(group => group.items.some(cake => cake.id === item.id))?.collection || '';
+      const collection = item.category === 'Cakes' ? cakeCollection(item) : '';
       return (category === 'All' || item.category === category) && (!stock || item.stock > 0) && (item.name + ' ' + item.category + ' ' + collection).toLowerCase().includes(search);
     });
     const sort = $('#store-sort').value;
-    if (sort === 'price-low') list.sort((a,b) => a.price-b.price);
-    if (sort === 'price-high') list.sort((a,b) => b.price-a.price);
+    if (sort === 'price-low') list.sort((a,b) => (a.price ?? Infinity) - (b.price ?? Infinity));
+    if (sort === 'price-high') list.sort((a,b) => (b.price ?? -Infinity) - (a.price ?? -Infinity));
     if (sort === 'name') list.sort((a,b) => a.name.localeCompare(b.name));
     const pages = Math.max(1, Math.ceil(list.length / pageSize));
     page = Math.min(page,pages);
     const start = (page-1)*pageSize;
     $('#products').innerHTML = list.length ? productCards(list.slice(start,start+pageSize)) : '<div class="store-empty"><h3>No treats found</h3><p>Try another search or clear your filters to see all available bakes.</p><button type="button" class="btn secondary" id="reset-empty-search">Show all bakes</button></div>';
-    $('#category-detail').innerHTML = category === 'Cakes' ? '<p class="store-cake-note">Cake prices are per kilogram &middot; Softcream included; other frostings cost extra.</p>' : '';
+    $('#category-detail').innerHTML = category === 'Cakes' ? '<p class="store-cake-note">Cake prices are per kilogram</p>' : '';
     $('#product-count').textContent = list.length ? (category === 'All' ? 'All bakes' : category) + ' ? ' + (start+1) + '-' + Math.min(start+pageSize,list.length) + ' of ' + list.length + ' items' : 'No matching items';
     $('#clear-store-filters').hidden = !search && category === 'All' && !stock && sort === 'featured';
     $('#product-pagination').innerHTML = pages > 1 ? '<button type="button" class="btn secondary" id="previous-products"' + (page === 1 ? ' disabled' : '') + '>&larr; Previous</button><span aria-live="polite">Page ' + page + ' of ' + pages + '</span><button type="button" class="btn secondary" id="next-products"' + (page === pages ? ' disabled' : '') + '>Next &rarr;</button>' : '';
@@ -2829,7 +2806,7 @@ function checkoutPage() {
         ...Object.fromEntries(
           new FormData(event.target)
         ),
-        items: bag,
+        items: bagDetails().map(({ id, quantity, excluded, notes }) => ({ id, quantity, excluded, notes })),
         deliveryLocation: $('#method').value === 'delivery' ? deliveryLocation : null
       };
 
@@ -2869,8 +2846,8 @@ function customCakePage(target = main) {
             ['0.5 kg','1 kg','1.5 kg','2 kg','3 kg','4 kg','5 kg'].map(size => '<option' + (size === '1 kg' ? ' selected' : '') + '>' + size + '</option>').join('') +
           '</select></label>' +
           '<label>Flavour<select name="flavor">' +
-            cakeMenu.map(group => '<optgroup label="' + escapeHTML(group.collection) + '">' +
-              group.items.map(cake => '<option>' + escapeHTML(cake.name) + '</option>').join("") +
+            cakeGroups.map(group => '<optgroup label="' + escapeHTML(group) + '">' +
+              products.filter(cake => cake.category === 'Cakes' && cakeCollection(cake) === group).map(cake => '<option>' + escapeHTML(cake.name) + '</option>').join("") +
               '</optgroup>').join("") +
           '</select></label>' +
           '<label>Requested date' +
@@ -2910,7 +2887,7 @@ function customCakePage(target = main) {
       const values = Object.fromEntries(new FormData(event.target));
       if ($('#cake-image-source').value === 'device') {
         const file = $('#cake-image-file').files[0];
-        values.reference_image = file ? await readAdminImage(file) : ''; 
+        values.reference_image = file ? await readAdminImage(file) : '';
       }
       const request = await api('/cakes', 'POST', values);
 
@@ -3289,12 +3266,12 @@ async function buyAgain(orderId) {
   for (const item of order.items) {
     const product = products.find(product=>product.id===item.id);
     const existing = bag.find(line=>line.id===item.id);
-    const available = product ? Math.max(0,Math.min(product.stock,50)-(existing?.quantity || 0)) : 0;
+    const available = product?.price != null ? Math.max(0,Math.min(product.stock,50)-(existing?.quantity || 0)) : 0;
     const quantity = Math.min(available,Number.isSafeInteger(item.quantity) ? item.quantity : 0);
     if (quantity < item.quantity) limited = true;
     if (!quantity) continue;
     if (existing) existing.quantity += quantity;
-    else bag.push({id:item.id,quantity,excluded:Array.isArray(item.excluded)?item.excluded:[],notes:typeof item.notes==='string'?item.notes:''});
+    else bag.push({id:item.id,quantity,excluded:Array.isArray(item.excluded)?item.excluded.filter(value => productIngredientPreferences(product).includes(value)):[],notes:typeof item.notes==='string'?item.notes:''});
     added += quantity;
   }
   if (!added) {toast('These items are currently unavailable or already at the stock limit in your bag.');return;}
@@ -3394,19 +3371,26 @@ async function orderPage() {
     orderPage().catch(error => toast(error.message));
 }
 
+function adminAllergenOptions(selected = []) {
+  return '<fieldset><legend>Customer allergen options</legend>' + allowedIngredientPreferences.map(name =>
+    '<label class="ingredient-option"><input type="checkbox" name="ingredient_option" value="' + escapeHTML(name) + '"' +
+    (selected.includes(name) ? ' checked' : '') + '>' + escapeHTML(name) + '</label>'
+  ).join('') + '</fieldset>';
+}
+
 function adminItemCards() {
   const categories = [...new Set([...bakeryCategories.map(category => category.name), ...products.map(product => product.category)])];
   return products.map(product => '<article class="panel"><h3>' + escapeHTML(product.name) + '</h3>' +
     photoImage(productPhoto(product), 'admin-product-photo') +
-    '<p>' + escapeHTML(product.category) + ' &middot; ' + money(product.price) + ' &middot; Stock: ' + product.stock + '</p>' +
+    '<p>' + escapeHTML(product.category) + ' &middot; ' + productPrice(product) + ' &middot; Stock: ' + product.stock + '</p>' +
     '<details><summary>Edit item</summary><form data-edit-product="' + product.id + '">' +
     '<label>Name<input name="name" maxlength="100" required value="' + escapeHTML(product.name) + '"></label>' +
     '<label>Category<select name="category">' + categories.map(category => '<option' + (category === product.category ? ' selected' : '') + '>' + escapeHTML(category) + '</option>').join('') + '</select></label>' +
     '<label>Replace image<input name="image_file" type="file" accept="image/jpeg,image/png,image/webp"></label>' +
     '<p class="small">JPG, PNG or WebP up to 10 MB. Leave unchanged to keep the current image.</p>' +
     '<label>Ingredients<textarea name="ingredients" maxlength="5000">' + escapeHTML(product.ingredients || '') + '</textarea></label>' +
-    '<label>Allergens<textarea name="allergens" maxlength="1000">' + escapeHTML(product.allergens || '') + '</textarea></label>' +
-    '<div class="fields"><label>Price<input name="price" type="number" min="1" max="1000000" step="1" required value="' + product.price + '"></label>' +
+    '<label>Allergens<textarea name="allergens" maxlength="1000">' + escapeHTML(product.allergens || '') + '</textarea></label>' + adminAllergenOptions(productIngredientPreferences(product)) +
+    '<div class="fields"><label>Price<input name="price" type="number" min="1" max="1000000" step="1" value="' + (product.price ?? '') + '"></label>' +
     '<label>Stock<input name="stock" type="number" min="0" max="10000" step="1" required value="' + product.stock + '"></label></div>' +
     '<button class="btn" style="margin-top:16px">Save changes</button></form></details>' +
     '<button type="button" class="btn secondary" style="margin-top:16px" data-delete-product="' + product.id + '">Delete item</button></article>').join('');
@@ -3464,9 +3448,43 @@ async function adminUserAnalysisPage() {
   try {
     const data = await api('/admin/user-analysis');
     host.innerHTML = renderUserAnalysis(data);
+    return true;
   } catch {
     host.textContent = 'Could not load user analysis. Reload the page to try again.';
+    return false;
   }
+}
+
+function setupAnalyticsAgent(pdf) {
+  const form = $('#analytics-agent-form');
+  const status = $('#analytics-agent-status');
+  const results = $('#analytics-agent-results');
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const submit = form.querySelector('button');
+    const values = new FormData(form);
+    const question = values.get('question').trim();
+    submit.disabled = true;
+    status.textContent = 'Preparing analysis…';
+    try {
+      const result = await api('/admin/ask-analytics', 'POST', { question, days: Number(values.get('days')) });
+      results.innerHTML = renderAnalyticsAgentReport(result.report);
+      const heading = document.createElement('h3');
+      heading.textContent = question;
+      const answer = document.createElement('p');
+      answer.className = 'analytics-agent-answer';
+      answer.textContent = result.answer || (result.status === 'unconfigured'
+        ? 'Set OPENAI_API_KEY on the server to enable AI answers. The aggregate report is available below.'
+        : 'The AI service is unavailable. The aggregate report is available below.');
+      results.prepend(heading, answer);
+      status.textContent = 'Report ready.';
+      pdf.disabled = false;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  };
 }
 
 async function financePage() {
@@ -3718,7 +3736,11 @@ async function adminPage() {
     cakes: 'Custom cakes', transactions: 'Transactions', finance: 'Finance', items: 'Items'
   };
   const view = Object.hasOwn(adminViews, requestedView) ? requestedView : 'home';
-  const userAnalysis = view === 'dashboard' && adminParams.get('tab') === 'user-analysis';
+  const analyticsTab = view === 'dashboard' ? adminParams.get('tab') : null;
+  const userAnalysis = analyticsTab === 'user-analysis';
+  const financeAnalysis = analyticsTab === 'finance';
+  const analyticsAgent = analyticsTab === 'ask';
+  const analyticsOverview = view === 'dashboard' && !userAnalysis && !financeAnalysis && !analyticsAgent;
   const activeOrders = data.orders.filter(order => !['completed', 'cancelled'].includes(order.status)).length;
   main.innerHTML =
     '<div class="admin-layout"><aside class="admin-sidebar">' +
@@ -3733,18 +3755,28 @@ async function adminPage() {
       '<div class="admin-toolbar"><strong class="admin-page-title">' + escapeHTML(adminViews[view]) + '</strong><button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch color theme"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z"/></svg></button><details id="admin-profile-menu" class="profile-menu"><summary aria-label="Open admin profile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg><span class="admin-display-name">Admin</span></summary><div class="profile-dropdown"><strong>' + escapeHTML(data.profile.name || data.profile.username) + '</strong><p class="small">Administrator</p><button id="view-admin-profile" type="button">Account details</button></div></details></div>' +
       '<section id="admin-profile" class="panel" hidden tabindex="-1"><div class="row"><h2>User profile</h2><button id="close-admin-profile" class="btn secondary">Close profile</button></div><p>Username: ' + escapeHTML(data.profile.username) + '</p><p>Role: Administrator</p><form id="admin-name-form"><label>Admin name<input name="name" maxlength="100" required value="' + escapeHTML(data.profile.name || data.profile.username) + '"></label><p class="error" role="alert"></p><button class="btn">Save name</button></form><h3>Sign-in and recovery</h3><form id="admin-credentials-form"><label>Username<input name="username" required autocomplete="username" value="' + escapeHTML(data.profile.username) + '"></label><label>Recovery email<input name="email" type="email" required value="' + escapeHTML(data.profile.email) + '"></label><label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label><button class="btn">Save sign-in details</button><p role="status"></p></form><button type="button" id="admin-change-password" class="btn secondary">Email password reset link and code</button><p id="admin-change-status" role="status"></p></section>' +
       '<section id="admin-home"' + (view === 'home' ? '' : ' hidden') + '>' + renderAdminHome(data, products) + '</section>' +
-      (view === 'dashboard' ? '<nav class="analytics-tabs" aria-label="Analytics sections">' +
-        '<a class="btn secondary" href="#/admin?view=dashboard"' + (userAnalysis ? '' : ' aria-current="page"') + '>Overview</a>' +
-        '<a class="btn secondary" href="#/admin?view=dashboard&amp;tab=user-analysis"' + (userAnalysis ? ' aria-current="page"' : '') + '>User Analysis</a></nav>' : '') +
-      (userAnalysis ? '<section aria-labelledby="admin-user-analysis-title"><h2 id="admin-user-analysis-title">User Analysis</h2>' +
+      (view === 'dashboard' ? '<div class="analytics-heading" id="analytics-report-header"><div><h2>Analytics</h2></div>' +
+        '<div class="analytics-heading-actions"><nav class="analytics-tabs" aria-label="Analytics sections">' +
+        '<a class="btn secondary" href="#/admin?view=dashboard"' + (analyticsOverview ? ' aria-current="page"' : '') + '>Overview</a>' +
+        '<a class="btn secondary" href="#/admin?view=dashboard&amp;tab=finance"' + (financeAnalysis ? ' aria-current="page"' : '') + '>Finance</a>' +
+        '<a class="btn secondary" href="#/admin?view=dashboard&amp;tab=user-analysis"' + (userAnalysis ? ' aria-current="page"' : '') + '>Users</a>' +
+        '<a class="btn secondary" href="#/admin?view=dashboard&amp;tab=ask"' + (analyticsAgent ? ' aria-current="page"' : '') + '>Ask Analytics</a></nav>' +
+        (analyticsOverview ? '<button type="button" class="btn secondary" id="dashboard-export">Export CSV</button>' : '') +
+        '<button type="button" class="btn secondary" id="analytics-export-pdf" disabled>Export PDF</button></div></div>' : '') +
+      (userAnalysis ? '<section class="analytics-print-section" aria-labelledby="admin-user-analysis-title"><h2 id="admin-user-analysis-title">User Analysis</h2>' +
         '<div id="admin-user-analysis-results" aria-live="polite">Loading user analysis&hellip;</div></section>' : '') +
+      (analyticsAgent ? '<section class="analytics-print-section" aria-labelledby="analytics-agent-title"><h2 id="analytics-agent-title">Ask Analytics</h2>' +
+        '<form class="panel analytics-agent-form" id="analytics-agent-form"><label>Period<select name="days"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select></label>' +
+        '<label>Question<textarea name="question" required maxlength="800" aria-describedby="analytics-agent-note" placeholder="How did orders and new registrations change compared with the previous period?"></textarea></label>' +
+        '<p id="analytics-agent-note" class="small">Uses aggregate order, finance, and registration data. Questions go to the AI provider, so leave out personal details.</p><button class="btn">Ask</button>' +
+        '<p role="status" id="analytics-agent-status"></p></form><div id="analytics-agent-results" aria-live="polite"></div></section>' : '') +
       (view === 'users' ? '<section id="admin-users"><h2>Registered users</h2>' +
         '<div class="fields"><label>Search users<input id="admin-users-search" type="search" placeholder="Name, email, phone or location" disabled></label></div>' +
         '<div id="admin-users-results" aria-live="polite">Loading users…</div></section>' : '') +
       '<section id="admin-cakes"' + (view === 'cakes' ? '' : ' hidden') + '><h2>Custom cake requests</h2><p>Review client ideas, reference images, and follow-up progress.</p><div class="fields"><label>Search requests<input id="cake-request-search" type="search" placeholder="Reference, client, flavour or requirements"></label><label>Status<select id="cake-request-status"><option value="">All statuses</option><option>new</option><option>reviewed</option><option>contacted</option><option>confirmed</option><option>preparing</option><option>ready</option><option>completed</option><option>cancelled</option><option>declined</option></select></label></div><div id="cake-request-list"></div></section>' +
-      '<section id="admin-dashboard"' + (view === 'dashboard' && !userAnalysis ? '' : ' hidden') + '><div class="analytics-heading"><div><span class="eyebrow">Subanese administration</span><h2>Analytics</h2><p>Orders, collections, inventory, and recorded exceptions</p></div><div class="analytics-heading-actions"><a class="btn secondary" href="#/admin?view=finance">Finance records</a><button type="button" class="btn secondary" id="dashboard-export">Export CSV</button></div></div><div class="analytics-filters"><label>Period<select id="dashboard-period"><option value="0">All time</option><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select></label><label>Fulfillment<select id="dashboard-method"><option value="">All types</option><option value="pickup">Pickup</option><option value="delivery">Delivery</option></select></label><label>Order status<select id="dashboard-status"><option value="">All statuses</option><option>confirmed</option><option>preparing</option><option>ready</option><option>out for delivery</option><option>completed</option><option>cancelled</option></select></label><label class="analytics-search">Search<input id="dashboard-search" type="search" placeholder="Customer or order reference"></label><button type="button" class="btn secondary" id="dashboard-reset">Reset</button><label>Trend<select id="dashboard-metric"><option value="value">Order value</option><option value="count">Order volume</option></select></label><label>Group by<select id="dashboard-group"><option value="day">Day</option><option value="week">Week</option><option value="month">Month</option></select></label></div><div id="dashboard-results" aria-live="polite"></div></section>' +
+      '<section id="admin-dashboard"' + (analyticsOverview ? ' class="analytics-print-section"' : ' hidden') + '><p class="analytics-print-context" id="analytics-print-filters"></p><div class="analytics-filters"><label>Period<select id="dashboard-period"><option value="0">All time</option><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select></label><label>Fulfillment<select id="dashboard-method"><option value="">All types</option><option value="pickup">Pickup</option><option value="delivery">Delivery</option></select></label><label>Order status<select id="dashboard-status"><option value="">All statuses</option><option>confirmed</option><option>preparing</option><option>ready</option><option>out for delivery</option><option>completed</option><option>cancelled</option></select></label><label class="analytics-search">Search<input id="dashboard-search" type="search" placeholder="Customer or order reference"></label><button type="button" class="btn secondary" id="dashboard-reset">Reset</button><label>Trend<select id="dashboard-metric"><option value="value">Order value</option><option value="count">Order volume</option></select></label><label>Group by<select id="dashboard-group"><option value="day">Day</option><option value="week">Week</option><option value="month">Month</option></select></label></div><div id="dashboard-results" aria-live="polite"></div></section>' +
       '<section id="admin-transactions"' + (view === 'transactions' ? '' : ' hidden') + '><div class="row"><h2>Transactions</h2><button type="button" id="export-transactions" class="btn secondary">Export CSV</button></div><p class="small">Exports the results matching your current search and status filters. Order ledger. Order status does not confirm payment or refunds.</p><div class="fields"><label>Search<input id="transaction-search" type="search" placeholder="Reference or customer"></label><label>Order status<select id="transaction-status"><option value="">All statuses</option>' + [...new Set(data.analytics.map(order => order.status))].map(status => '<option>' + escapeHTML(status) + '</option>').join('') + '</select></label></div><div id="transaction-results" aria-live="polite"></div></section>' +
-      '<section id="admin-finance"' + (view === 'finance' ? '' : ' hidden') + '><div id="finance-content"></div></section>' +
+      '<section id="admin-finance"' + (financeAnalysis ? ' class="analytics-print-section"' : view === 'finance' ? '' : ' hidden') + '><div id="finance-content"></div></section>' +
       '<section id="admin-orders"' + (view === 'orders' ? '' : ' hidden') + '><h2>Orders</h2>' +
       '<div class="table"><table>' +
         '<thead><tr>' +
@@ -3795,10 +3827,10 @@ async function adminPage() {
           [...new Set([...bakeryCategories.map(category => category.name), ...products.map(product => product.category)])].map(category => '<option>' + escapeHTML(category) + '</option>').join('') +
         '</select></label></div>' +
         '<label>Choose image<input name="image_file" type="file" accept="image/jpeg,image/png,image/webp"></label>' +
-        '<p class="small">JPG, PNG or WebP up to 10 MB. A placeholder is used if no image is selected.</p>' +
+        '<p class="small">JPG, PNG or WebP up to 10 MB. You can add an image later.</p>' +
         '<label>Ingredients<textarea name="ingredients" maxlength="5000" required placeholder="One ingredient per line, or separated by commas"></textarea></label>' +
-        '<label>Allergens<textarea name="allergens" maxlength="1000" required placeholder="List allergens, or state if none are declared"></textarea></label>' +
-        '<div class="fields"><label>Price<input name="price" type="number" min="1" max="1000000" step="1" required></label>' +
+        '<label>Allergens<textarea name="allergens" maxlength="1000" required placeholder="List allergens, or state if none are declared"></textarea></label>' + adminAllergenOptions() +
+        '<div class="fields"><label>Price<input name="price" type="number" min="1" max="1000000" step="1"></label>' +
         '<label>Available stock<input name="stock" type="number" min="0" max="10000" step="1" value="12" required></label></div>' +
         '<p id="add-item-error" class="error" role="alert"></p>' +
         '<button class="btn">Add item</button>' +
@@ -3836,6 +3868,10 @@ async function adminPage() {
   syncThemeButtons();
   const drawDashboard = () => {
     const filters={period:Number($('#dashboard-period').value),method:$('#dashboard-method').value,status:$('#dashboard-status').value,query:$('#dashboard-search').value,metric:$('#dashboard-metric').value,group:$('#dashboard-group').value};
+    const selectedLabels = ['#dashboard-period', '#dashboard-method', '#dashboard-status', '#dashboard-metric', '#dashboard-group']
+      .map(id => $(id).selectedOptions[0].textContent);
+    if (filters.query.trim()) selectedLabels.push('Search: ' + filters.query.trim());
+    $('#analytics-print-filters').textContent = selectedLabels.join(' · ');
     const model=dashboardModel(data.analytics,data.finance,filters);
     model.marketingHolidays=data.marketingHolidays;
     $('#dashboard-results').innerHTML=renderAnalytics(model);
@@ -3850,7 +3886,7 @@ async function adminPage() {
   ['#dashboard-period','#dashboard-method','#dashboard-status','#dashboard-metric','#dashboard-group'].forEach(id=>$(id).onchange=drawDashboard);
   $('#dashboard-search').oninput=drawDashboard;
   $('#dashboard-reset').onclick=()=>{$('#dashboard-period').value='30';$('#dashboard-method').value='';$('#dashboard-status').value='';$('#dashboard-search').value='';$('#dashboard-metric').value='value';$('#dashboard-group').value='day';drawDashboard();};
-  if (view === 'dashboard' && !userAnalysis) drawDashboard();
+  if (analyticsOverview) drawDashboard();
   const drawTransactions = () => {
     const query = $('#transaction-search').value.trim().toLowerCase();
     const status = $('#transaction-status').value;
@@ -3861,9 +3897,15 @@ async function adminPage() {
   $('#transaction-search').oninput = drawTransactions;
   $('#transaction-status').onchange = drawTransactions;
   drawTransactions();
-  if (view === 'finance') await financePage();
+  const pdf = $('#analytics-export-pdf');
+  if (view === 'finance' || financeAnalysis) await financePage();
   if (view === 'users') await adminUsersPage();
-  if (userAnalysis) await adminUserAnalysisPage();
+  const reportReady = analyticsOverview || financeAnalysis || (userAnalysis && await adminUserAnalysisPage());
+  if (pdf) {
+    pdf.disabled = !reportReady;
+    pdf.onclick = () => window.print();
+  }
+  if (analyticsAgent) setupAnalyticsAgent(pdf);
   if(view==='items') {
     const params=new URLSearchParams(location.hash.split('?')[1]||'');
     const product=Number(params.get('product'));
@@ -3947,8 +3989,8 @@ async function adminPage() {
         const product = products.find(product => product.id === Number(form.dataset.editProduct));
         const image = await readAdminImage(form.elements.image_file.files[0], product.image_url || '');
         await api('/admin/products/' + product.id, 'PATCH', {
-          name: values.name, category: values.category, price: Number(values.price), stock: Number(values.stock),
-          ingredients: values.ingredients, allergens: values.allergens, image_url: image
+          name: values.name, category: values.category, price: values.price === '' ? null : Number(values.price), stock: Number(values.stock),
+          ingredients: values.ingredients, allergens: values.allergens, image_url: image, ingredient_options: new FormData(form).getAll('ingredient_option')
         });
         await refreshProducts(); await adminPage(); toast('Item updated.');
       } catch (error) { toast(error.message); }
@@ -3989,8 +4031,8 @@ async function adminPage() {
       }
       await api('/admin/products', 'POST', {
         name: values.name, category: values.category,
-        price: Number(values.price), stock: Number(values.stock),
-        ingredients: values.ingredients, allergens: values.allergens, image_url: image
+        price: values.price === '' ? null : Number(values.price), stock: Number(values.stock),
+        ingredients: values.ingredients, allergens: values.allergens, image_url: image, ingredient_options: new FormData(form).getAll('ingredient_option')
       });
       await refreshProducts();
       await adminPage();
