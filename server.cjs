@@ -15,6 +15,36 @@ const appBootVersion = randomBytes(8).toString('hex');
 const PORT = Number(process.env.PORT || 3000);
 const CURRENCY = process.env.CURRENCY || "KES";
 const DELIVERY_FEE = 350;
+const bakeryPhone = (process.env.BAKERY_PUBLIC_PHONE || '').trim();
+const bakeryEmail = (process.env.BAKERY_PUBLIC_EMAIL || '').trim();
+const contactLinks = [
+  ...(/^\+[1-9]\d{7,14}$/.test(bakeryPhone) ? [
+    ['Call us', 'tel:' + bakeryPhone], ['WhatsApp', 'https://wa.me/' + bakeryPhone.slice(1)]
+  ] : []),
+  ...(/^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$/.test(bakeryEmail) ? [['Email', 'mailto:' + bakeryEmail]] : [])
+];
+const socialLinks = [
+  ['Instagram', 'instagram.com'], ['Facebook', 'facebook.com'], ['TikTok', 'tiktok.com']
+].flatMap(([label, domain]) => {
+  try {
+    const url = new URL(process.env['BAKERY_' + label.toUpperCase() + '_URL']);
+    return url.protocol === 'https:' && !url.username && !url.password &&
+      (url.hostname === domain || url.hostname === 'www.' + domain) ? [[label, url.href]] : [];
+  } catch { return []; }
+});
+const bakeryReviews = (() => {
+  try {
+    const records = JSON.parse(process.env.BAKERY_REVIEWS_JSON || '[]');
+    if (!Array.isArray(records)) return [];
+    return records.filter(review => review && typeof review.author === 'string' && review.author.trim() &&
+      typeof review.quote === 'string' && review.quote.trim() && [1, 2, 3, 4, 5].includes(review.rating)
+    ).slice(0, 6).map(({author, quote, rating}) => ({author:author.trim().slice(0,80), quote:quote.trim().slice(0,500), rating}));
+  } catch { return []; }
+})();
+function publicLinksMarkup(links) {
+  return links.map(([label, href]) => '<li><a href="' +
+    href.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '">' + label + '</a></li>').join('');
+}
 
 const db = new DatabaseSync(
   process.env.DATABASE_PATH || path.join(__dirname, "subanese.sqlite")
@@ -473,6 +503,12 @@ const server = http.createServer(async (request, response) => {
       return response.end(request.method === 'HEAD' ? undefined : asset);
     }
 
+    if (["GET", "HEAD"].includes(request.method) && pathname === "/brand/bakery-spread.jpeg") {
+      const image = fs.readFileSync(path.join(__dirname, "public", "brand", "bakery-spread.jpeg"));
+      response.writeHead(200, {"Content-Type":"image/jpeg", "Content-Length":image.length, "Cache-Control":"public, max-age=86400"});
+      return response.end(request.method === "HEAD" ? undefined : image);
+    }
+
     if (["GET", "HEAD"].includes(request.method) && pathname === "/brand/logo.jpeg") {
       const original = path.join(__dirname, "Logo", "LOGO.jpeg");
       const file = fs.existsSync(original) ? original : path.join(__dirname, 'public', 'brand', 'monogram.svg');
@@ -564,6 +600,15 @@ const server = http.createServer(async (request, response) => {
         currency: CURRENCY,
         deliveryFee: DELIVERY_FEE,
         products: db.prepare("SELECT * FROM products WHERE active = 1").all(),
+        reviews: bakeryReviews,
+        recentlyOrdered: db.prepare(`
+          SELECT json_extract(item.value, '$.id') AS id, COUNT(*) AS orders
+          FROM orders, json_each(orders.items) AS item
+          JOIN products ON products.id = json_extract(item.value, '$.id')
+          WHERE orders.status = 'completed' AND orders.created >= ?
+            AND products.active = 1 AND products.stock > 0 AND products.price IS NOT NULL
+          GROUP BY products.id ORDER BY COUNT(*) DESC, products.id LIMIT 4
+        `).all(new Date(Date.now() - 30 * 86400000).toISOString()),
       });
     }
 
@@ -2073,11 +2118,15 @@ body:not(.admin-view) .store-card .store-allergens { font-size: 12px; line-heigh
   <nav aria-label="Main navigation">
     <a href="#/shop">Shop</a>
     <a href="#/custom">Custom cakes</a>
+    <a href="#/about">About</a>
+    <a href="#/contact">Contact</a>
   </nav>
+  <a class="header-shop-search" href="#/shop?search=1" aria-label="Search the bakery"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></a>
+  <a class="btn header-order" href="#/shop">Order now</a>
 
   <button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch color theme"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z"/></svg></button>
   <button class="btn secondary" id="bag" aria-haspopup="dialog" aria-controls="cart">
-    Cart <span id="count" aria-live="polite" aria-atomic="true">0</span>
+    <span>View cart</span> <span id="count" aria-live="polite" aria-atomic="true">0</span><span id="bag-total" hidden></span>
   </button>
   <div id="customer-account-menu"><a href="#/account" id="customer-account-link" class="btn secondary">Sign in</a></div>
 </header>
@@ -2088,10 +2137,12 @@ body:not(.admin-view) .store-card .store-allergens { font-size: 12px; line-heigh
 
 <footer>
   <a class="brand site-brand footer-brand" href="#/" aria-label="Subanese home"><span class="brand-logo"><img src="/brand/logo.jpeg" alt="" width="80" height="80"></span><span class="brand-wordmark">Subanese<small>WE BAKE, YOU TAKE</small></span></a>
-  <p>A little flour. A little butter. A whole lot of love.</p>
-  <p>
-    Freshly baked treats for your sweetest moments.
-  </p>
+  <div class="bakery-footer-links" id="bakery-contact" tabindex="-1">
+    <div><h2>Shop</h2><ul><li><a href="#/shop?category=Cakes">Cakes</a></li><li><a href="#/shop?category=Cookies">Cookies</a></li><li><a href="#/shop?category=Bread">Bread</a></li><li><a href="#/shop?category=Pastries">Pastries</a></li></ul></div>
+    <div><h2>Services</h2><ul><li><a href="#/custom">Custom cakes</a></li><li><a href="#/about">Pickup and delivery</a></li></ul></div>
+    <div><h2>Contact</h2><ul>${publicLinksMarkup(contactLinks) || '<li><a href="#/custom">Ask about a custom order</a></li>'}</ul></div>
+    ${socialLinks.length ? '<div><h2>Social</h2><ul>' + publicLinksMarkup(socialLinks) + '</ul></div>' : ''}
+  </div>
 </footer>
 
 <dialog id="cart" aria-labelledby="cart-title">
@@ -2141,6 +2192,8 @@ let products = [];
 let currency = "KES";
 let deliveryFee = 350;
 let bag = [];
+let recentlyOrdered = [];
+let customerReviews = [];
 
 try {
   bag = JSON.parse(
@@ -2208,6 +2261,16 @@ function toast(message) {
   }, 4000);
 }
 
+function markSelectedProducts() {
+  const selected = new Map(bagDetails().map(item => [item.id, item.quantity]));
+  document.querySelectorAll('.minimal-product [data-add]').forEach(button => {
+    const quantity = selected.get(Number(button.dataset.add));
+    button.closest('.minimal-product').toggleAttribute('data-in-cart', Boolean(quantity));
+    if (quantity) button.setAttribute('aria-description', quantity + ' in your cart');
+    else button.removeAttribute('aria-description');
+  });
+}
+
 function saveBag() {
   localStorage.setItem(
     "subanese-bag",
@@ -2218,7 +2281,11 @@ function saveBag() {
     (total, item) => total + item.quantity,
     0
   );
+  const total = subtotal();
+  $("#bag-total").textContent = money(total);
+  $("#bag-total").hidden = total === 0;
   $("#bag").hidden = false;
+  markSelectedProducts();
 }
 
 function bagDetails() {
@@ -2262,7 +2329,11 @@ function addToBag(id, preferences) {
   }
 
   saveBag();
-  toast("Added a little sweetness to your bag.");
+  const cartButton = $("#bag");
+  cartButton.animate?.([{transform:"translateY(5px)"},{transform:"translateY(0)"}], {
+    duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180
+  });
+  toast("Added to your cart.");
   return true;
 }
 
@@ -2382,17 +2453,27 @@ function ingredientList(product) {
   return items.length ? '<ul>' + items.map(value => '<li>' + escapeHTML(value) + '</li>').join('') + '</ul>' : '<p>Full ingredient list: please confirm with the bakery.</p>';
 }
 
+function productCardPhoto(product) {
+  return photoImage(productPhoto(product)) || '<span class="product-photo-pending">Photo coming soon</span>';
+}
+
+function productCardMeta(product) {
+  const recent = recentlyOrdered.find(item => item.id === product.id);
+  return recent ? recent.orders + (recent.orders === 1 ? ' order' : ' orders') + ' in 30 days' : product.category + ' · 48 hours’ notice';
+}
+
 function productCards(list) {
   return list.map(product => '<article class="product store-card minimal-product"><button type="button" class="minimal-product-link" data-product="' + product.id + '" aria-haspopup="dialog" aria-controls="cake-details" aria-label="View details for ' + escapeHTML(product.name) + (!product.stock ? ' (sold out)' : '') + '">' +
-    '<span class="minimal-product-name">' + escapeHTML(product.name) + '</span><span class="minimal-product-image">' + photoImage(productPhoto(product)) + '</span>' +
+    '<span class="minimal-product-name">' + escapeHTML(product.name) + '</span><span class="minimal-product-image">' + productCardPhoto(product) + '</span>' + '<span class="product-card-meta">' + escapeHTML(productCardMeta(product)) + '</span>' +
     '<span class="minimal-product-price">' + productPrice(product) + (product.price !== null && product.category === 'Cakes' ? ' <small>/ 1 kg cake</small>' : '') + '</span></button><button type="button" class="btn minimal-add" data-add="' + product.id + '" aria-label="Add ' + escapeHTML(product.name) + ' to bag"' + (!product.stock || product.price === null ? ' disabled' : '') + '>' + (product.price === null ? 'Price pending' : product.stock ? 'Add to bag +' : 'Sold out') + '</button></article>').join('');
 }
 
 function bindAddButtons() {
   window.SubaneseUI?.mountProductCards({
-    products, photo: product => photoImage(productPhoto(product)), productPrice,
+    products, photo: productCardPhoto, productMeta: productCardMeta, productPrice,
     onDetails: showProduct, onAdd: addToBag,
   });
+  markSelectedProducts();
   document.querySelectorAll('[data-product]').forEach(button => { if (!button.closest('[data-react-product]')) button.onclick = () => showProduct(Number(button.dataset.product)); });
   document.querySelectorAll('[data-image]').forEach(button => { button.onclick = () => showProductImage(Number(button.dataset.image)); });
   document.querySelectorAll("[data-add]").forEach(
@@ -2419,25 +2500,38 @@ function recentlyViewedMarkup() {
 }
 
 function homePage() {
-  const featured = [...products.filter(product => product.stock > 0), ...products.filter(product => !product.stock)].slice(0,4);
-  const cake = products.find(product => product.category === 'Cakes' && product.stock > 0) || products[0];
-  const photo = cake ? productPhoto(cake) : {image: '', alt: ''};
-  main.innerHTML = '<div class="premium-home discovery-home"><form id="home-search" class="discovery-search" role="search"><label for="home-search-input">Find your next sweet favourite</label><div><input id="home-search-input" name="q" type="search" placeholder="Search cakes, cookies, flavours..." maxlength="100"><button class="btn" type="submit">Search the bakery</button></div></form>' +
-    '<section class="discovery-categories" aria-labelledby="browse-title"><div class="premium-section-heading"><h2 id="browse-title">Shop by category</h2><a class="text-link" href="#/shop">See all &rarr;</a></div><div class="discovery-category-grid">' + bakeryCategories.map(category => '<a class="premium-category" href="#/shop?category=' + encodeURIComponent(category.name) + '"><img src="' + escapeHTML(category.image) + '" alt="' + escapeHTML(category.photoAlt) + '" width="220" height="220" loading="lazy" decoding="async"><h3>' + escapeHTML(category.name) + '</h3></a>').join('') + '</div></section>' +
-    '<section class="premium-hero discovery-hero" aria-labelledby="home-title"><div class="premium-hero-copy"><span class="eyebrow">Subanese &middot; We bake, you take</span><h1 id="home-title">Make room for<br><em>sweet moments.</em></h1><p>Cakes for your celebrations. Little treats for your everyday. Find something delicious to share.</p><div class="premium-actions"><a class="btn" href="#/shop">Shop the bakes &rarr;</a><a class="btn secondary" href="#/custom">Create a custom cake</a></div><p class="premium-order-note">At least 48 hours of notice &middot; Pickup or delivery</p></div><figure class="premium-hero-media">' + (photo.image ? photoImage(photo) + '<figcaption>' + escapeHTML(cake.name) + '</figcaption>' : '') + '</figure></section>' +
-    '<section class="premium-section" aria-labelledby="featured-title"><div class="premium-section-heading"><div><span class="eyebrow">Explore the selection</span><h2 id="featured-title">Featured bakes</h2></div><a class="text-link" href="#/shop">See all bakes &rarr;</a></div><div class="grid premium-featured">' + (featured.length?productCards(featured):'<p>Our selection will appear here when items are available.</p>') + '</div></section>' +
-    recentlyViewedMarkup() + '<section class="premium-custom"><div><span class="eyebrow">Something personal</span><h2>Your occasion.<br><em>Your kind of cake.</em></h2><p>Share your flavours, design ideas, and celebration date.</p><a class="btn" href="#/custom">Create a custom cake &rarr;</a></div><div class="premium-custom-note"><span>Made for</span><strong>the moments<br>you share.</strong></div></section>' +
-    '<section class="premium-section"><div class="premium-section-heading"><h2>Good things, made simple.</h2></div><ol class="premium-steps"><li><h3>Choose your bakes</h3><p>Browse the bakery and add your preferences.</p></li><li><h3>Select your date and details</h3><p>Allow at least 48 hours before your occasion.</p></li><li><h3>Pickup or delivery</h3><p>Choose how to receive your order at checkout.</p></li></ol></section></div>';
-  document.querySelector('.site-header #home-search')?.remove();
-  $('.site-header').appendChild($('#home-search'));
+  const featured = products.filter(product => product.stock > 0 && product.price !== null).slice(0,4);
+  const popular = recentlyOrdered.map(item => products.find(product => product.id === item.id)).filter(Boolean);
+  const counts = new Map();
+  for (const product of products) counts.set(product.category, (counts.get(product.category) || 0) + 1);
+  const categories = [...new Set([...bakeryCategories.map(category => category.name), ...counts.keys()])].map(name => {
+    const photo = stockPhotos[name];
+    const count = counts.get(name) || 0;
+    return '<a class="premium-category" href="#/shop?category=' + encodeURIComponent(name) + '">' +
+      (photo ? '<img src="' + pexelsImage(photo[0], 500) + '" alt="" width="500" height="280" loading="lazy" decoding="async">' : '') +
+      '<span><strong>' + escapeHTML(name) + '</strong><small>' + (count ? count + (count === 1 ? ' bake' : ' bakes') : 'Coming soon') + '</small></span></a>';
+  }).join('');
+  const gallery = products.filter(product => product.image_url).slice(0,6);
+  const showcase = [369267, 6211106, 30877403].map(id =>
+    '<a href="https://www.pexels.com/photo/' + id + '/"><img src="' + pexelsImage(id, 420) + '" alt="Celebration cake design inspiration" width="420" height="420" loading="lazy" decoding="async"></a>'
+  ).join('');
+  main.innerHTML = '<div class="premium-home discovery-home">' +
+    '<section class="premium-hero discovery-hero" aria-labelledby="home-title"><div class="premium-hero-copy"><h1 id="home-title">Freshly baked for life’s sweetest moments</h1><p>Cakes, pastries and treats made to order for pickup or delivery.</p><div class="premium-actions"><a class="btn" href="#/shop">Shop bakes &rarr;</a><a class="btn secondary" href="#/custom">Order a custom cake</a></div></div>' +
+    '<figure class="premium-hero-media"><img src="/brand/bakery-spread.jpeg" alt="Celebration cake with berry cupcakes, cookies and glazed doughnuts" width="1440" height="960" fetchpriority="high" decoding="async"></figure></section>' +
+    '<ul class="bakery-benefits" aria-label="Ordering benefits"><li>Made to order</li><li>Pickup or delivery</li><li>Custom cake designs</li><li>Order at least 48 hours ahead</li></ul>' +
+    '<section class="discovery-categories" aria-labelledby="browse-title"><div class="premium-section-heading"><h2 id="browse-title">Shop by category</h2><a class="text-link" href="#/shop">All bakes &rarr;</a></div><div class="discovery-category-grid">' + categories + '</div></section>' +
+    '<section class="premium-section" aria-labelledby="featured-title"><div class="premium-section-heading"><h2 id="featured-title">' + (popular.length ? 'Best sellers' : 'Featured bakes') + '</h2><a class="text-link" href="#/shop">See all bakes &rarr;</a></div><div class="grid premium-featured">' + productCards(popular.length ? popular : featured) + '</div></section>' +
+    '<section class="premium-custom bakery-custom"><div><h2>Need a custom cake?</h2><p>Birthdays, weddings, graduations and corporate events.</p><a class="btn" href="#/custom">Request a custom design &rarr;</a></div>' +
+    '<figure><div class="bakery-showcase">' + showcase + '</div><figcaption>Design inspiration from Pexels</figcaption></figure></section>' +
+    '<section class="premium-section" id="how-it-works"><div class="premium-section-heading"><h2>Order in three simple steps</h2></div><ol class="premium-steps"><li><h3>Choose your treats</h3><p>Browse the bakery and let us know about any dietary requests.</p></li><li><h3>Pick a date</h3><p>Choose pickup or delivery and allow at least 48 hours.</p></li><li><h3>We bake to order</h3><p>We prepare your bakes for your chosen date.</p></li></ol></section>' +
+    (customerReviews.length ? '<section class="premium-section" aria-labelledby="review-title"><div class="premium-section-heading"><h2 id="review-title">What our customers say</h2></div><div class="bakery-about-grid">' +
+      customerReviews.map(review => '<figure class="bakery-review"><span class="review-rating" aria-label="' + review.rating + ' out of 5 stars">' + '&#9733;'.repeat(review.rating) + '</span><blockquote>' +
+        escapeHTML(review.quote) + '</blockquote><figcaption>' + escapeHTML(review.author) + '</figcaption></figure>').join('') + '</div></section>' : '') +
+    '<section class="premium-section bakery-about" id="bakery-about" tabindex="-1"><div class="premium-section-heading"><h2>Why choose Subanese?</h2></div><div class="bakery-about-grid"><div><h3>Made for your date</h3><p>Choose pickup or delivery when you place your order.</p></div><div><h3>Designed for your occasion</h3><p>Share colours, a message and reference photos with your custom cake request.</p></div><div><h3>Ingredients you can check</h3><p>See recipe ingredients and send dietary requests for bakery confirmation.</p></div></div></section>' +
+    (gallery.length ? '<section class="premium-section" aria-labelledby="bakery-gallery"><div class="premium-section-heading"><h2 id="bakery-gallery">Fresh from the oven</h2></div><div class="bakery-gallery">' + gallery.map(product =>
+      '<button type="button" data-product="' + product.id + '">' + photoImage(productPhoto(product)) + '<span>' + escapeHTML(product.name) + '</span></button>').join('') + '</div></section>' : '') +
+    recentlyViewedMarkup() + '</div><div id="shop-section"></div><div id="custom-section"></div>';
   $('#clear-recent')?.addEventListener('click', () => { try { localStorage.removeItem('subanese-viewed'); } catch {} homePage(); });
-  $('#home-search').onsubmit = event => {
-    event.preventDefault();
-    const query = $('#home-search-input').value.trim();
-    location.hash = '#/shop' + (query ? '?q=' + encodeURIComponent(query) : '');
-  };
-  bindAddButtons();
-  main.insertAdjacentHTML('beforeend', '<div id="shop-section"></div><div id="custom-section"></div>');
   shopPage($('#shop-section'));
   customCakePage($('#custom-section'));
 }
@@ -2484,15 +2578,27 @@ function categoryCards(list) {
 function renderCategoryNavigation() {
   const navigation = $('#category-nav');
   const route = location.hash.split('?')[0] || '#/';
-  if (!['#/', '#/shop', '#/custom'].includes(route)) { navigation.innerHTML = ''; navigation.hidden = true; return; }
+  if (!['#/', '#/shop', '#/custom', '#/about', '#/contact'].includes(route)) { navigation.innerHTML = ''; navigation.hidden = true; return; }
   navigation.hidden = false;
   const selected = route === '#/shop' ? new URLSearchParams(location.hash.split('?')[1] || '').get('category') || 'All' : '';
   const categories = [...new Set([...bakeryCategories.map(category=>category.name), ...products.map(product=>product.category)])];
-  navigation.innerHTML = '<details class="category-menu"><summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1"/></svg>All categories<svg class="category-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="category-menu-links"><a href="#/shop"'+(selected==='All'?' aria-current="page"':'')+'>All bakes</a>'+categories.map(category=>'<a href="#/shop?category='+encodeURIComponent(category)+'"'+(selected===category?' aria-current="page"':'')+'>'+escapeHTML(category)+'</a>').join('')+'</div></details>';
+  const categoryLinks = categories.map(name => {
+    const { description, icon } = bakeryCategories.find(category => category.name === name) || {};
+    return '<a href="#/shop?category=' + encodeURIComponent(name) + '"' +
+      (selected === name ? ' aria-current="page"' : '') + '><strong>' + (icon ? '<span class="category-menu-icon" aria-hidden="true">' + escapeHTML(icon) + '</span>' : '') + escapeHTML(name) + '</strong>' +
+      (description ? '<span>' + escapeHTML(description) + '</span>' : '') + '</a>';
+  }).join('');
+  navigation.innerHTML = '<details class="category-menu"><summary>All categories<span class="category-chevron" aria-hidden="true"></span></summary>' +
+    '<div class="category-menu-links"><div class="category-menu-heading"><strong>Shop the bakery</strong>' +
+    '<a class="category-menu-all" href="#/shop"' + (selected === 'All' ? ' aria-current="page"' : '') + '>All bakes <span aria-hidden="true">&rarr;</span></a></div>' +
+    '<div class="category-menu-grid">' + categoryLinks + '</div></div></details>';
   const menu = navigation.querySelector('details');
   menu.onkeydown = event => { if(event.key==='Escape'){menu.open=false;menu.querySelector('summary').focus();} };
   menu.onfocusout = event => { if(!menu.contains(event.relatedTarget)) menu.open=false; };
-  navigation.querySelectorAll('a').forEach(link=>link.onclick=()=>{menu.open=false;if(link.getAttribute('href')===location.hash)$('#shop-section')?.scrollIntoView({block:'start'});});
+  navigation.querySelectorAll('a').forEach(link => link.onclick = () => {
+    menu.open = false;
+    if (link.getAttribute('href') === location.hash) window.scrollTo(0, 0);
+  });
 }
 document.addEventListener('pointerdown', event => {
   const menu = document.querySelector('.category-menu');
@@ -2502,12 +2608,12 @@ document.addEventListener('pointerdown', event => {
 function shopPage(target = main) {
   const selected = new URLSearchParams(location.hash.split('?')[1] || '').get('category') || 'All';
   const categories = [...new Set([...bakeryCategories.map(category => category.name), ...products.map(product => product.category)])];
-  const pageSize = target === main ? 16 : Math.max(1, products.length);
+  const pageSize = 16;
   let page = 1;
-  target.innerHTML = '<section class="section store-shop" aria-label="Bake shop"><div class="store-service"><span>Made to order &middot; 48h notice</span><span>Pickup or delivery</span><a href="#/custom">Need a custom cake? &nearr;</a></div>' +
+  target.innerHTML = '<section class="section store-shop" aria-label="Bake shop"><div class="store-service"><span>Freshly baked to order &middot; 48 hours’ notice</span><span>Pickup or delivery</span><a href="#/custom">Need a custom cake? &nearr;</a></div>' +
     '<h2>Shop the bakery</h2><div class="store-toolbar"><label class="store-search">Search the bakery<input id="search" type="search" placeholder="Try chocolate, vanilla, or cookies"></label><label>Category<select id="category"><option>All</option>' + categories.map(category => '<option>' + escapeHTML(category) + '</option>').join('') + '</select></label>' +
     '<label>Sort by<select id="store-sort"><option value="featured">Featured</option><option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option><option value="name">Name: A to Z</option></select></label><label class="store-available"><input id="store-available" type="checkbox"> In stock only</label></div>' +
-    '<div class="store-results-bar"><p id="product-count" aria-live="polite"></p><button type="button" id="clear-store-filters" class="store-reset" hidden>Clear filters</button></div><div id="category-detail"></div><div class="grid" id="products"></div><nav id="product-pagination" class="product-pagination" aria-label="Product pages"></nav></section>';
+    '<div class="store-category-shortcuts" role="group" aria-label="Shop categories"></div><div class="store-results-bar"><p id="product-count" aria-live="polite"></p><button type="button" id="clear-store-filters" class="store-reset" hidden>Clear filters</button></div><div id="category-detail"></div><div class="grid" id="products"></div><nav id="product-pagination" class="product-pagination" aria-label="Product pages"></nav></section>';
   $('#category').value = categories.includes(selected) ? selected : 'All';
   $('#search').value = new URLSearchParams(location.hash.split('?')[1] || '').get('q') || '';
   function draw() {
@@ -2528,7 +2634,20 @@ function shopPage(target = main) {
     const start = (page-1)*pageSize;
     $('#products').innerHTML = list.length ? productCards(list.slice(start,start+pageSize)) : '<div class="store-empty"><h3>No treats found</h3><p>Try another search or clear your filters to see all available bakes.</p><button type="button" class="btn secondary" id="reset-empty-search">Show all bakes</button></div>';
     $('#category-detail').innerHTML = category === 'Cakes' ? '<p class="store-cake-note">Cake prices are per kilogram</p>' : '';
-    $('#product-count').textContent = list.length ? (category === 'All' ? 'All bakes' : category) + ' ? ' + (start+1) + '-' + Math.min(start+pageSize,list.length) + ' of ' + list.length + ' items' : 'No matching items';
+    const noun = list.length === 1 ? 'bake' : 'bakes';
+    $('#product-count').textContent = list.length ? list.length + ' ' + noun + (category === 'All' ? ' to explore' : ' in ' + category) : 'No matching bakes';
+    const shortcuts = $('.store-category-shortcuts');
+    const shortcutNames = ['All', ...categories];
+    if (!shortcuts.children.length) {
+      for (const name of shortcutNames) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = name === 'All' ? 'All bakes' : name;
+        button.onclick = () => { $('#category').value = name; page = 1; draw(); };
+        shortcuts.append(button);
+      }
+    }
+    Array.from(shortcuts.children).forEach((button, index) => button.setAttribute('aria-pressed', String(shortcutNames[index] === category)));
     $('#clear-store-filters').hidden = !search && category === 'All' && !stock && sort === 'featured';
     $('#product-pagination').innerHTML = pages > 1 ? '<button type="button" class="btn secondary" id="previous-products"' + (page === 1 ? ' disabled' : '') + '>&larr; Previous</button><span aria-live="polite">Page ' + page + ' of ' + pages + '</span><button type="button" class="btn secondary" id="next-products"' + (page === pages ? ' disabled' : '') + '>Next &rarr;</button>' : '';
     const changePage = delta => { page += delta; draw(); scrollToItems(); $('#product-pagination button:not(:disabled)')?.focus({preventScroll:true}); };
@@ -4057,12 +4176,13 @@ async function adminUpdate(url, body) {
 async function refreshProducts() {
   const data = await api("/products");
   products = data.products;
+  recentlyOrdered = data.recentlyOrdered || [];
+  customerReviews = data.reviews || [];
   currency = data.currency;
   deliveryFee = data.deliveryFee;
 }
 
 async function route() {
-  document.querySelector('.site-header #home-search')?.remove();
   await refreshCustomerAccountLink();
   document.body.classList.toggle('admin-view', location.hash.split('?')[0] === '#/admin');
   renderCategoryNavigation();
@@ -4072,12 +4192,17 @@ async function route() {
     const pathname =
       location.hash.split("?")[0] || "#/";
 
-    if (["#/", "#/shop", "#/custom"].includes(pathname)) {
+    if (pathname === "#/shop") {
+      shopPage();
+      if (new URLSearchParams(location.hash.split('?')[1]).has('search')) $('#search').focus();
+    } else if (["#/", "#/custom", "#/about", "#/contact"].includes(pathname)) {
       homePage();
-      if (pathname !== "#/") {
-        const section = pathname === "#/shop" ? '#shop-section' : '#custom-section';
-        requestAnimationFrame(() => $(section)?.scrollIntoView({block:'start'}));
-      }
+      const section = {"#/custom":"#custom-section", "#/about":"#bakery-about", "#/contact":"#bakery-contact"}[pathname];
+      if (section) requestAnimationFrame(() => {
+        const destination = $(section);
+        destination?.scrollIntoView({block:'start'});
+        if (destination?.hasAttribute('tabindex')) destination.focus({preventScroll:true});
+      });
     } else if (pathname === "#/checkout") {
       checkoutPage();
 
