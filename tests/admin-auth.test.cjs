@@ -6,7 +6,7 @@ const {createAdminAuth} = require('../admin-auth.cjs');
 test('inline browser scripts compile with login and recovery forms',()=>{
   const fs = require('node:fs'), vm = require('node:vm');
   const source=fs.readFileSync(require.resolve('../server.cjs'),'utf8');
-  const html=source.slice(source.indexOf('const HTML = String.raw`')+'const HTML = String.raw`'.length,source.lastIndexOf('`')).replace('${JSON.stringify(cakeCatalog)}','[]');
+  const html=source.slice(source.indexOf('const HTML = String.raw`')+'const HTML = String.raw`'.length,source.lastIndexOf('`')).replace(/\$\{JSON\.stringify\(\w+\)\}/g, '[]');
   let count=0;
   for(const match of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) { new vm.Script(match[1]); count++; }
   assert.ok(count>=2);
